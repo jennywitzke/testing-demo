@@ -3,9 +3,11 @@ name: LendIt CI
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
     branches: [main]
+
+permissions:
+  contents: read
 
 defaults:
   run:
@@ -68,9 +70,6 @@ jobs:
   e2e:
     needs: [integration]
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
     steps:
       - uses: actions/checkout@v4
 
@@ -79,15 +78,6 @@ jobs:
           dotnet-version: '10.0.x'
 
       - uses: docker/setup-buildx-action@v3
-
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository_owner }}/lendit
-          tags: |
-            type=ref,event=branch
-            type=semver,pattern={{version}}
 
       - name: Build image once (load locally for E2E and UI)
         uses: docker/build-push-action@v6
@@ -139,20 +129,72 @@ jobs:
           path: dotnet-app/TestResults
           if-no-files-found: ignore
 
+      - name: Scan tested image with Trivy (pinned)
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.58.1 image \
+            --severity HIGH,CRITICAL \
+            --ignore-unfixed \
+            --exit-code 1 \
+            lendit:ci
+
+      - name: Save tested image for publish-test
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: docker save lendit:ci -o lendit-ci.tar
+
+      - name: Upload tested image artifact
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lendit-image
+          path: dotnet-app/lendit-ci.tar
+          retention-days: 1
+
+  publish-test:
+    needs: [e2e]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: test
+    permissions:
+      contents: read
+      packages: write
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Download tested image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: lendit-image
+          path: .
+
+      - name: Compute dev version
+        id: ver
+        run: |
+          chmod +x .github/scripts/version.sh
+          .github/scripts/version.sh >> "$GITHUB_OUTPUT"
+          echo "OWNER=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+
       - name: Log in to GHCR
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push tested image to GHCR
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
-        env:
-          TAGS: ${{ steps.meta.outputs.tags }}
+      - name: Push tested image and tag dev channel (same digest)
         run: |
-          for tag in $TAGS; do
-            docker tag lendit:ci "$tag"
-            docker push "$tag"
-          done
+          IMAGE="ghcr.io/${{ steps.ver.outputs.OWNER }}/lendit"
+          docker load -i lendit-ci.tar
+          docker tag lendit:ci "${IMAGE}:sha-${{ github.sha }}"
+          docker push "${IMAGE}:sha-${{ github.sha }}"
+          docker buildx imagetools create \
+            --tag "${IMAGE}:${{ steps.ver.outputs.VERSION }}" \
+            "${IMAGE}:sha-${{ github.sha }}"
